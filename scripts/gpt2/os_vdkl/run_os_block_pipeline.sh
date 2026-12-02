@@ -24,6 +24,12 @@
 #   P2_INIT [merged]    merged = TIES-merged student; sft = the protocol's usual init (as WASD)
 #   RKL_BETA [0.5]  RKL_SCHEDULE [linear]  EXPERT_TEMP [1.0]  STUDENT_TEMP [2]
 #   SKIP_PREPARE [0]  set 1 when the data and checkpoints are already in place
+#
+# Smoke-test knobs (defaults = the full run above):
+#   TRAIN_NUM [-1] Dolly train examples (-1 = all)   DEV_NUM [1000] Dolly valid examples
+#   TOTAL_ITERS [] cap optimizer steps per training phase (empty = epochs x steps/epoch)
+#   LM_DATA_DIR [processed_data/openwebtext/gpt2/512/10M/]
+#   EVAL_EXTRA_ARGS [] extra evaluate.py options for stage 5, e.g. "--dev-num 8"
 
 set -euo pipefail
 
@@ -63,6 +69,10 @@ RKL_SCHEDULE=${RKL_SCHEDULE:-linear}
 EXPERT_TEMP=${EXPERT_TEMP:-1.0}
 STUDENT_TEMP=${STUDENT_TEMP:-2}
 SKIP_PREPARE=${SKIP_PREPARE:-0}
+TRAIN_NUM=${TRAIN_NUM:--1}
+DEV_NUM=${DEV_NUM:-1000}
+TOTAL_ITERS=${TOTAL_ITERS:-}
+export EVAL_EXTRA_ARGS=${EVAL_EXTRA_ARGS:-}
 
 if [ $((BATCH % (GPUS * GRAD_ACC))) -ne 0 ]; then
     echo "BATCH=${BATCH} is not divisible by GPUS*GRAD_ACC=$((GPUS * GRAD_ACC))" >&2
@@ -94,7 +104,7 @@ mkdir -p "${P1_DIR}" "${CACHE}" "${P2_DIR}" "${LOG_DIR}"
 
 TEACHER="${ROOT}/results/gpt2/train/sft/gpt2-xlarge/"
 DATA_DIR="${ROOT}/processed_data/dolly/full/gpt2/"
-LM_DATA_DIR="${ROOT}/processed_data/openwebtext/gpt2/512/10M/"
+LM_DATA_DIR=${LM_DATA_DIR:-"${ROOT}/processed_data/openwebtext/gpt2/512/10M/"}
 DS_CONFIG="${ROOT}/configs/deepspeed/ds_config_zero1_bf16.json"
 if [ "${PROTOCOL}" = "B" ]; then
     STUDENT_INIT="${ROOT}/results/gpt2/train/init/gpt2-base"
@@ -126,7 +136,7 @@ launch() {  # launch <port> <log> finetune options...
 COMMON=(
     --base-path "${ROOT}" --teacher-model-path "${TEACHER}" --ckpt-name gpt2-base --teacher-ckpt-name xlarge-sft
     --teacher-model-fp16 --n-gpu "${GPUS}" --model-type gpt2
-    --data-dir "${DATA_DIR}" --num-workers 4 --dev-num 1000
+    --data-dir "${DATA_DIR}" --num-workers 4 --dev-num "${DEV_NUM}" --train-num "${TRAIN_NUM}"
     --lr "${LR}" --batch-size "${MICRO_BS}" --gradient-accumulation-steps "${GRAD_ACC}"
     --warmup-iters 0 --lr-decay-style cosine --weight-decay 1e-2 --clip-grad 1.0 --kd-ratio 1.0
     --max-length 512 --max-prompt-length 256
@@ -134,6 +144,7 @@ COMMON=(
     --seed "${SEED}" --deepspeed --deepspeed_config "${DS_CONFIG}"
     --do-sample --top-k 0 --top-p 1.0 --temperature 1.0 --student-temp "${STUDENT_TEMP}"
     --resume --tqdm
+    ${TOTAL_ITERS:+--total-iters "${TOTAL_ITERS}"}
     ${PROTOCOL_OPTS[@]+"${PROTOCOL_OPTS[@]}"}
 )
 
@@ -195,7 +206,7 @@ for name in ${CANDIDATES}; do
     mkdir -p "${out}"
     launch "${port}" "${LOG_DIR}/3_val_${name}.log" \
         --base-path "${ROOT}" --model-path "${CACHE}/${name}" --ckpt-name gpt2-base --n-gpu "${GPUS}" \
-        --model-type gpt2 --data-dir "${DATA_DIR}" --num-workers 2 --dev-num 1000 \
+        --model-type gpt2 --data-dir "${DATA_DIR}" --num-workers 2 --dev-num "${DEV_NUM}" \
         --eval-batch-size "${EVAL_BS}" --max-length 512 --max-prompt-length 256 \
         --do-eval --eval-gen --save "${out}" --seed "${SEED}" --type os-val \
         --deepspeed --deepspeed_config "${DS_CONFIG}" \
