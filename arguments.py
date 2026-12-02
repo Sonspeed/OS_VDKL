@@ -301,6 +301,32 @@ def add_os_vdkl_args(parser: argparse.ArgumentParser):
                        help="report wall time for this many full epochs at the current batch size")
     group.add_argument("--estimate-dev-num", type=int, default=None,
                        help="scale the measured validation time up to this many dev examples")
+
+    # phase 1: K LoRA experts inside the last blocks (type [adaptive-]os-block)
+    group.add_argument("--os-block", action="store_true",
+                       help="attach K LoRA experts to mlp.c_fc / mlp.c_proj of the last blocks")
+    group.add_argument("--os-block-layers", type=str, default="last4",
+                       help="'lastN' or a comma list of block indices")
+    group.add_argument("--os-block-targets", type=str, default="mlp.c_fc,mlp.c_proj")
+    group.add_argument("--os-lora-dropout", type=float, default=0.05)
+    group.add_argument("--os-teacher-temp", type=float, default=1.0,
+                       help="teacher temperature in the phase-1 loss (WASD keeps the teacher at 1)")
+    group.add_argument("--os-chunk-tokens", type=int, default=32)
+
+    # phase 2: FKL to the teacher + RKL to a frozen phase-1 expert (type [adaptive-]os-p2)
+    group.add_argument("--expert-model-path", type=str, default=None,
+                       help="frozen plain-GPT-2 expert used as the RKL target")
+    group.add_argument("--expert-rkl-coef", type=float, default=0.5)
+    group.add_argument("--expert-rkl-schedule", type=str, default="linear", choices=["linear", "constant"])
+    group.add_argument("--expert-temp", type=float, default=1.0)
+
+    # runtime
+    group.add_argument("--resume", action="store_true",
+                       help="resume from the last finished epoch in --resume-dir if one exists")
+    group.add_argument("--resume-dir", type=str, default=None,
+                       help="resume state directory (default: <save>/resume)")
+    group.add_argument("--tqdm", action="store_true",
+                       help="show the training tqdm bar even when stderr is not a terminal")
     return parser
 
 

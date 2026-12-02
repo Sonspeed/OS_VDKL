@@ -7,6 +7,7 @@ log.txt with one "dev | ... 'rougeL': <score>" line per evaluation. Evaluations
 that precede the first checkpoint (e.g. the one before training) are skipped.
 """
 import argparse
+import json
 import re
 import sys
 from pathlib import Path
@@ -23,6 +24,22 @@ def main():
     log_path = run_dir / "log.txt"
     if not run_dir.is_dir():
         sys.exit(f"run directory not found: {run_dir}")
+
+    # Runs from the resumable trainer record one score per checkpoint step in
+    # val_scores.json, which stays correct when an epoch is re-run after a crash.
+    scores_path = run_dir / "val_scores.json"
+    if scores_path.is_file():
+        with scores_path.open() as f:
+            recorded = json.load(f)
+        steps = sorted(int(p.name) for p in run_dir.iterdir() if p.is_dir() and p.name.isdigit())
+        pairs = [(s, float(recorded[str(s)]["rougeL"])) for s in steps if str(s) in recorded]
+        if not pairs:
+            sys.exit(f"no checkpoint in {run_dir} has a score in {scores_path}")
+        best_step, best_score = max(pairs, key=lambda x: x[1])
+        for step, score in pairs:
+            print(f"step {step:>8d} | dev rougeL {score:.4f}" + ("  <- best" if step == best_step else ""), file=sys.stderr)
+        print(best_step)
+        return
     if not log_path.is_file():
         sys.exit(f"log.txt not found: {log_path}")
 

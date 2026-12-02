@@ -67,6 +67,9 @@ model = AutoModelForCausalLM.from_pretrained("{repo_id}")
 
 
 def push_checkpoint(folder, repo_id, private=False):
+    if os.environ.get("OS_VDKL_NO_PUSH") == "1":
+        print(f"OS_VDKL_NO_PUSH=1: not uploading {folder} to {repo_id}", flush=True)
+        return None
     from huggingface_hub import HfApi
 
     folder = os.path.abspath(folder)

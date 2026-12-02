@@ -174,6 +174,29 @@ def get_model(args, device):
     
     print_rank(f"Model load time: {ed_time - st_time}s")
 
+    if getattr(args, "os_block", False):
+        if getattr(args, "os_vdkl", False):
+            raise ValueError("--os-block and --os-vdkl are different student designs; pass only one.")
+        from os_vdkl.block_lora import attach_block_experts, lora_parameter_count
+        model = attach_block_experts(
+            model,
+            num_experts=args.os_num_branches,
+            rank=args.os_lora_rank,
+            alpha=args.os_lora_alpha,
+            dropout=args.os_lora_dropout,
+            init_scale=args.os_init_scale,
+            layers=args.os_block_layers,
+            targets=args.os_block_targets,
+        )
+        if dist.get_rank() == 0:
+            print(
+                f" > os-block expert parameters: {lora_parameter_count(model)} "
+                f"(K={args.os_num_branches}, r={args.os_lora_rank}, blocks={model.os_block_config['layers']}, "
+                f"targets={args.os_block_targets})",
+                flush=True,
+            )
+        return model
+
     from os_vdkl.multi_lora import attach_os_multi_lora
     model = attach_os_multi_lora(model, args)
     if getattr(args, "os_vdkl", False) and dist.get_rank() == 0:

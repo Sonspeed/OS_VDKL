@@ -42,6 +42,14 @@ from distillm import skewed_forward_kl, skewed_reverse_kl
 from distillm import SampleGenerator, ReplayBuffer
 from distillm import last_os_vdkl_metrics
 from os_vdkl.multi_lora import save_os_multi_lora, unwrap_model
+from os_vdkl import block_lora
+from os_vdkl.block_losses import (
+    fkl_rkl_expert_loss,
+    last_block_metrics,
+    os_block_mixture_nll,
+    os_block_train_loss,
+)
+from os_vdkl import resume as resume_utils
 
 from rouge_metric import compute_metrics
 
@@ -154,6 +162,12 @@ def save_student_checkpoint(args, tokenizer, model, save_dir):
     print_rank(f"Model save to {save_dir}")
     tokenizer.save_pretrained(save_dir)
     core = model.module if hasattr(model, "module") else model
+    if getattr(core, "os_block_router", None) is not None:
+        # Block experts live in os_block_lora.pt; the HF files are the plain backbone.
+        with block_lora.detached_lora_params(core):
+            core.save_pretrained(save_dir, safe_serialization=False)
+        block_lora.save_sidecar(core, save_dir)
+        return
     # Branch adapters live in os_multi_lora.pt. Keep them out of the HF
     # state dict so AutoModelForCausalLM can load the distilled student.
     held = {}
@@ -192,6 +206,23 @@ def get_teacher_model(args, device):
 
     model.eval()
 
+    return model
+
+
+def get_expert_model(args, device):
+    """Frozen phase-1 expert (a plain GPT-2 checkpoint) used as the phase-2 RKL target."""
+    if os.path.exists(os.path.join(args.expert_model_path, block_lora.SIDECAR_NAME)) or \
+            os.path.exists(os.path.join(args.expert_model_path, "os_multi_lora.pt")):
+        raise ValueError(
+            f"{args.expert_model_path} still has LoRA sidecars; pass a merged expert from tools/os_block_merge.py"
+        )
+    dtype = torch.bfloat16 if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else torch.float16
+    model = AutoModelForCausalLM.from_pretrained(args.expert_model_path, device_map={"": device}, torch_dtype=dtype)
+    model.eval()
+    for param in model.parameters():
+        param.requires_grad_(False)
+    if dist.get_rank() == 0:
+        print(f" > expert model {args.expert_model_path} | {sum(p.numel() for p in model.parameters())} params", flush=True)
     return model
 
 
@@ -265,6 +296,9 @@ def prepare_dataset(args, tokenizer):
 
 
 def pt_loss(args, model, model_batch, no_model_batch):
+    if getattr(args, "os_block", False):
+        # Pretraining CE on the uniform expert mixture, the same distribution as L_global.
+        return os_block_mixture_nll(model, model_batch, no_model_batch["label"])
     core = unwrap_model(model) if getattr(args, "os_vdkl", False) else None
     previous_mode = getattr(core, "os_decode_mode", None) if core is not None else None
     if core is not None and hasattr(core, "os_decode_mode"):
@@ -388,7 +422,16 @@ def get_sparse_cost_kernel(args, model, teacher_model, device):
     return mat_K, mat_Kt
 
 
-def get_distil_loss(args, tokenizer, model, teacher_model, model_batch, no_model_batch, logits, epoch, mat_K=None, mat_Kt=None, outputs=None):
+def get_distil_loss(args, tokenizer, model, teacher_model, model_batch, no_model_batch, logits, epoch, mat_K=None, mat_Kt=None, outputs=None,
+                    expert_model=None, global_step=1):
+    if isinstance(args.type, str) and "os-p2" in args.type:
+        if expert_model is None:
+            raise ValueError("--type os-p2 needs --expert-model-path")
+        with torch.no_grad():
+            teacher_model.eval()
+            teacher_logits = teacher_model(**model_batch, use_cache=False).logits
+            expert_logits = expert_model(**model_batch, use_cache=False).logits
+        return fkl_rkl_expert_loss(args, logits, teacher_logits, expert_logits, no_model_batch, global_step)
     with torch.no_grad():
         teacher_model.eval()
         teacher_outputs = teacher_model(**model_batch, use_cache=False)
@@ -458,7 +501,7 @@ def get_teacher_lm_loss(args, tokenizer, model, teacher_model, model_batch):
     return lm_loss
 
 
-def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, optimizer: AdamW, lr_scheduler, dataset, device, teacher_model=None):
+def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, optimizer: AdamW, lr_scheduler, dataset, device, teacher_model=None, expert_model=None):
     print_rank("Start Fine-tuning")
 
     # print_inspect(model, '*')
@@ -484,9 +527,28 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
     total_loss, total_distil_loss, total_time = 0.0, 0.0, 0.0
 
     adaptive_threshold = args.init_threshold if "adaptive" in args.type else None
-    # prev_avg_loss, _ = evaluate(args, tokenizer, model, dataset["dev"], "dev", 0, device, adaptive_threshold)
-    prev_avg_loss = evaluate(args, tokenizer, model, dataset["dev"], "dev", 0, device, adaptive_threshold)
     replay_buffer = ReplayBuffer(args)
+    start_epoch = 0
+    resumed = resume_utils.load_epoch_state(args, model, replay_buffer) if getattr(args, "resume", False) else None
+    if resumed is not None:
+        step = int(resumed["step"])
+        global_step = int(resumed["global_step"])
+        adaptive_threshold = resumed.get("adaptive_threshold", adaptive_threshold)
+        prev_avg_loss = float(resumed["prev_avg_loss"])
+        args.eval_time_history = list(resumed.get("eval_time_history", []) or [])
+        start_epoch = int(resumed["epochs_done"])
+        print_rank(
+            f"resume | {start_epoch} epochs done | global step {global_step} | "
+            f"threshold {adaptive_threshold} | replay buffer {len(replay_buffer)}"
+        )
+        save_rank(f"resume | {start_epoch} epochs done | global step {global_step}", os.path.join(args.save, "log.txt"))
+        if "pt_train" in dataset:
+            pt_sampler.set_epoch(start_epoch)
+            pt_train_iter = iter(pt_train_dataloader)
+    else:
+        # prev_avg_loss, _ = evaluate(args, tokenizer, model, dataset["dev"], "dev", 0, device, adaptive_threshold)
+        prev_avg_loss = evaluate(args, tokenizer, model, dataset["dev"], "dev", 0, device, adaptive_threshold, step_tag=0)
+    uses_block_metrics = getattr(args, "os_block", False) or (isinstance(args.type, str) and "os-p2" in args.type)
 
     total_res = []
     os_metric_sums = {}
@@ -506,16 +568,25 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
     )
     if progress_lines:
         print(f"@@progress_total {int(args.total_iters)}", flush=True)
-    elif dp_rank == 0 and sys.stderr.isatty():
-        train_bar = tqdm(total=int(args.total_iters), desc="train", unit="step", dynamic_ncols=True, file=sys.stderr)
+    elif dp_rank == 0 and (sys.stderr.isatty() or getattr(args, "tqdm", False)):
+        train_bar = tqdm(
+            total=int(args.total_iters), initial=min(int(args.total_iters), global_step - 1),
+            desc="train", unit="step", dynamic_ncols=True, file=sys.stderr,
+            mininterval=1.0 if sys.stderr.isatty() else 10.0,
+        )
 
-    if args.amid_div_name in ['wass', 'sink'] and not getattr(args, "os_vdkl", False):
+    if args.amid_div_name in ['wass', 'sink'] and not getattr(args, "os_vdkl", False) \
+            and not getattr(args, "os_block", False) and "os-p2" not in args.type:
         mat_K, mat_Kt = get_sparse_cost_kernel(args, model, teacher_model, device)
     else:
         mat_K, mat_Kt = None, None
 
-    for epoch in range(args.epochs):
+    for epoch in range(start_epoch, args.epochs):
+        if global_step > args.total_iters:
+            break
         sampler.set_epoch(epoch)
+        if train_bar is not None:
+            train_bar.set_description(f"train ep {epoch + 1}/{args.epochs}")
 
         model.train()
         for it, (model_batch, no_model_batch, gen_data) in enumerate(train_dataloader):
@@ -573,27 +644,40 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
 
                     model.train()
 
-            if getattr(args, "os_vdkl", False):
-                os_core = unwrap_model(model)
-                if hasattr(os_core, "os_decode_mode"):
-                    # kd_ratio == 1 drops the token CE, so skip the mixture logits on this forward.
-                    os_core.os_decode_mode = "mixture" if args.kd_ratio is not None and args.kd_ratio < 1 else "base"
-                    os_core.os_branch_ids = None
-                    os_core.os_force_branch = None
-
-            outputs = model(**model_batch, use_cache=False)
-
-            logits = outputs.logits
-            if args.model_parallel:
-                raise NotImplementedError
+            if getattr(args, "os_block", False):
+                if teacher_model is None:
+                    raise ValueError("--os-block training needs --teacher-model-path")
+                # K-fold expert forward + detached-base local pass; no plain forward needed.
+                distil_loss = os_block_train_loss(args, model, teacher_model, model_batch, no_model_batch)
+                if args.kd_ratio is not None and args.kd_ratio < 1:
+                    lm_loss = os_block_mixture_nll(model, model_batch, no_model_batch["label"])
+                    loss = (1 - args.kd_ratio) * lm_loss + args.kd_ratio * distil_loss
+                else:
+                    loss = distil_loss
             else:
-                lm_loss = loss_func(logits.float().view(-1, logits.shape[-1]), no_model_batch["label"].view(-1))
+                if getattr(args, "os_vdkl", False):
+                    os_core = unwrap_model(model)
+                    if hasattr(os_core, "os_decode_mode"):
+                        # kd_ratio == 1 drops the token CE, so skip the mixture logits on this forward.
+                        os_core.os_decode_mode = "mixture" if args.kd_ratio is not None and args.kd_ratio < 1 else "base"
+                        os_core.os_branch_ids = None
+                        os_core.os_force_branch = None
 
-            if teacher_model is not None:
-                distil_loss = get_distil_loss(args, tokenizer, model, teacher_model, model_batch, no_model_batch, logits, epoch, mat_K=mat_K, mat_Kt=mat_Kt, outputs=outputs)
-                loss = (1 - args.kd_ratio) * lm_loss + args.kd_ratio * distil_loss
-            else:
-                loss = lm_loss
+                outputs = model(**model_batch, use_cache=False)
+
+                logits = outputs.logits
+                if args.model_parallel:
+                    raise NotImplementedError
+                else:
+                    lm_loss = loss_func(logits.float().view(-1, logits.shape[-1]), no_model_batch["label"].view(-1))
+
+                if teacher_model is not None:
+                    distil_loss = get_distil_loss(args, tokenizer, model, teacher_model, model_batch, no_model_batch, logits, epoch,
+                                                  mat_K=mat_K, mat_Kt=mat_Kt, outputs=outputs,
+                                                  expert_model=expert_model, global_step=global_step)
+                    loss = (1 - args.kd_ratio) * lm_loss + args.kd_ratio * distil_loss
+                else:
+                    loss = lm_loss
 
             if args.lm_data_dir is not None:
                 assert args.lm_coef is not None
@@ -622,8 +706,8 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
                 step_time_count += 1
 
             # Logging
-            if getattr(args, "os_vdkl", False) and teacher_model is not None:
-                os_metrics = last_os_vdkl_metrics()
+            if (getattr(args, "os_vdkl", False) or uses_block_metrics) and teacher_model is not None:
+                os_metrics = last_block_metrics() if uses_block_metrics else last_os_vdkl_metrics()
                 if os_metrics:
                     os_metric_steps += 1
                     for key, value in os_metrics.items():
@@ -694,7 +778,7 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
             # Evaluation
             if args.eval_interval and global_step % args.eval_interval == 0 and step % args.gradient_accumulation_steps == 0:
                 # curr_avg_loss, cur_res = evaluate(args, tokenizer, model, dataset["dev"], "dev", epoch, device, adaptive_threshold)
-                curr_avg_loss = evaluate(args, tokenizer, model, dataset["dev"], "dev", epoch, device, adaptive_threshold)
+                curr_avg_loss = evaluate(args, tokenizer, model, dataset["dev"], "dev", epoch, device, adaptive_threshold, step_tag=global_step)
                 if "adaptive" in args.type:
                     if curr_avg_loss >= prev_avg_loss + args.loss_eps:
                         adaptive_threshold += 0.1
@@ -726,6 +810,16 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
             if global_step > args.total_iters:
                 break
         else:
+            # The epoch finished: commit a resume point (model, optimizer, scheduler, RNG, replay buffer).
+            if getattr(args, "resume", False) and args.save:
+                resume_utils.save_epoch_state(args, model, epoch + 1, {
+                    "step": step,
+                    "global_step": global_step,
+                    "adaptive_threshold": adaptive_threshold,
+                    "prev_avg_loss": float(prev_avg_loss),
+                    "eval_time_history": list(getattr(args, "eval_time_history", []) or []),
+                }, replay_buffer)
+                print_rank(f"resume point saved after epoch {epoch + 1} (global step {global_step})")
             continue
         break
 
@@ -747,7 +841,7 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
                     handle.write("\n")
                 write_time_estimate(args, estimate)
         dist.barrier()
-        if getattr(args, "hf_repo", None):
+        if getattr(args, "hf_repo", None) and os.environ.get("OS_VDKL_NO_PUSH") != "1":
             if dist.get_rank() == 0:
                 from os_vdkl.publish import push_checkpoint
                 push_checkpoint(final_dir, args.hf_repo, private=bool(getattr(args, "hf_private", False)))
@@ -756,7 +850,21 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
     return model
 
 
-def evaluate(args, tokenizer, model, dataset: LMTrainDataset, split, epoch, device, adaptive_threshold=None):
+def _record_val_score(args, step_tag, res):
+    """Keep one validation ROUGE-L per checkpoint step (re-runs after a resume overwrite)."""
+    path = os.path.join(args.save, "val_scores.json")
+    scores = {}
+    if os.path.exists(path):
+        with open(path) as handle:
+            scores = json.load(handle)
+    scores[str(int(step_tag))] = res
+    tmp = path + ".tmp"
+    with open(tmp, "w") as handle:
+        json.dump(scores, handle, indent=1, sort_keys=True)
+    os.replace(tmp, path)
+
+
+def evaluate(args, tokenizer, model, dataset: LMTrainDataset, split, epoch, device, adaptive_threshold=None, step_tag=None):
     eval_t0 = time.time()
     collate_fn = dataset.collate
 
@@ -776,6 +884,10 @@ def evaluate(args, tokenizer, model, dataset: LMTrainDataset, split, epoch, devi
             os_core.os_decode_mode = "mixture"
             os_core.os_branch_ids = None
             os_core.os_force_branch = None
+
+    # Phase-1 block experts: the loss is the mixture NLL, and every expert is decoded.
+    block_router = getattr(unwrap_model(model), "os_block_router", None) if getattr(args, "os_block", False) else None
+    gen_routes = list(range(block_router.num_experts)) if block_router is not None else [None]
 
     generation_config = GenerationConfig(
         do_sample=args.do_sample,
@@ -797,58 +909,80 @@ def evaluate(args, tokenizer, model, dataset: LMTrainDataset, split, epoch, devi
     all_loss = 0.0
     step = 0
 
-    all_response_ids = []
+    all_response_ids = {r: [] for r in gen_routes}
 
     with torch.no_grad():
         for it, (model_batch, no_model_batch, gen_data) in enumerate(tqdm(dataloader, desc="Evaluating", disable=(dist.get_rank() != 0))):
             dataset.move_to_device(model_batch, no_model_batch, gen_data, device)
-            logits = model(**model_batch).logits
-            if args.model_parallel:
-                raise NotImplementedError
+            if block_router is not None:
+                loss = os_block_mixture_nll(model, model_batch, no_model_batch["label"])
             else:
-                loss = loss_func(logits.view(-1, logits.shape[-1]), no_model_batch["label"].view(-1))
+                logits = model(**model_batch).logits
+                if args.model_parallel:
+                    raise NotImplementedError
+                else:
+                    loss = loss_func(logits.view(-1, logits.shape[-1]), no_model_batch["label"].view(-1))
 
             max_new_tokens = args.max_length - gen_data["input_ids"].size(1)
 
             if args.eval_gen:
-                gen_out = model.generate(**gen_data, generation_config=generation_config, max_new_tokens=max_new_tokens)
+                for route_id in gen_routes:
+                    if route_id is None:
+                        gen_out = model.generate(**gen_data, generation_config=generation_config, max_new_tokens=max_new_tokens)
+                    else:
+                        with block_lora.route(model, route_id):
+                            gen_out = model.generate(**gen_data, generation_config=generation_config, max_new_tokens=max_new_tokens)
 
-                full_ids = gen_out.sequences
+                    full_ids = gen_out.sequences
 
-                full_ids = F.pad(full_ids, (0, args.max_length - full_ids.shape[1]), value=tokenizer.pad_token_id)
+                    full_ids = F.pad(full_ids, (0, args.max_length - full_ids.shape[1]), value=tokenizer.pad_token_id)
 
-                response_ids = full_ids[:, gen_data["input_ids"].size(1):]
-                all_response_ids.append(response_ids)
+                    response_ids = full_ids[:, gen_data["input_ids"].size(1):]
+                    all_response_ids[route_id].append(response_ids)
 
             dist.all_reduce(loss, dist.ReduceOp.SUM, group=dp_group)
             loss = loss / dp_world_size
             all_loss += loss.item()
             step += 1
 
+    responses_by_route = {}
     if args.eval_gen:
-        all_response_ids = torch.cat(all_response_ids, dim=0)
-        all_response_ids = all_gather(all_response_ids, dim=1, world_size=dp_world_size, group=dp_group, op="stack")
-        all_response_ids = all_response_ids.view(-1, all_response_ids.size(-1))
-
-        responses = tokenizer.batch_decode(all_response_ids, skip_special_tokens=True)
+        for route_id in gen_routes:
+            ids = torch.cat(all_response_ids[route_id], dim=0)
+            ids = all_gather(ids, dim=1, world_size=dp_world_size, group=dp_group, op="stack")
+            ids = ids.view(-1, ids.size(-1))
+            responses_by_route[route_id] = tokenizer.batch_decode(ids, skip_special_tokens=True)
 
     if get_rank() == 0:
+        avg_loss = all_loss / step
         if args.eval_gen:
             references = dataset.answers
-            responses = responses[:len(references)]
-
-            res = compute_metrics(responses, references)
-
-            eval_dir = os.path.join(args.save, "eval", str(epoch))
+            eval_dir = os.path.join(args.save, "eval", str(epoch if step_tag is None else step_tag))
             print_rank(eval_dir)
             os.makedirs(eval_dir, exist_ok=True)
-            with open(os.path.join(eval_dir, "answers.jsonl"), "w") as f:
-                for resp in responses:
-                    f.write(json.dumps({"text": resp}) + "\n")
+            results = {}
+            for route_id in gen_routes:
+                responses = responses_by_route[route_id][:len(references)]
+                results[route_id] = compute_metrics(responses, references)
+                name = "answers.jsonl" if route_id is None else f"answers_expert{route_id}.jsonl"
+                with open(os.path.join(eval_dir, name), "w") as f:
+                    for resp in responses:
+                        f.write(json.dumps({"text": resp}) + "\n")
+            if block_router is not None:
+                for route_id in gen_routes:
+                    expert_line = f"{split}_expert{route_id} | {results[route_id]}"
+                    print_rank(expert_line)
+                    save_rank(expert_line, os.path.join(args.save, "log.txt"))
+                best = max(gen_routes, key=lambda r: results[r]["rougeL"])
+                res = dict(results[best])
+                res["best_expert"] = best
+                res["experts_rougeL"] = [results[r]["rougeL"] for r in gen_routes]
+            else:
+                res = results[None]
+            if split == "dev" and step_tag is not None:
+                _record_val_score(args, step_tag, dict(res, avg_loss=avg_loss))
         else:
             res = {}
-
-        avg_loss = all_loss / step
 
         if "adaptive" in args.type:
             log_str = f"{split} | avg_loss: {avg_loss} | {res} | threshold: {adaptive_threshold}"
@@ -929,8 +1063,11 @@ def main():
     else:
         teacher_model = None
 
+    expert_model = get_expert_model(args, device) if getattr(args, "expert_model_path", None) else None
+
     if args.do_train:
-        model = finetune(args, tokenizer, model, optimizer, lr_scheduler, dataset, device, teacher_model=teacher_model)
+        model = finetune(args, tokenizer, model, optimizer, lr_scheduler, dataset, device,
+                         teacher_model=teacher_model, expert_model=expert_model)
 
     if args.do_eval:
         evaluate(args, tokenizer, model, dataset["test"], "test", 0, device)
